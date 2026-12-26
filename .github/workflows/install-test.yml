@@ -1,0 +1,514 @@
+name: Install test
+
+# Installs Gentoo with ./install inside a VM, lets the installed system boot by
+# itself and checks it: the stage3 was accepted with a pinned release key, the
+# static network configuration is applied by dhcpcd on OpenRC, and the regular
+# user exists and can become root via doas.
+#
+# The changes are merged for the test. The installer runs from a small
+# live system (EFI, one empty disk, ext4, no encryption) and gets its answers
+# over ssh. Everything the test needs is written by the "Write the test
+# scripts" step, so the test lives in this one file.
+
+on:
+  push:
+    branches: [test/install-vm]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Full install in a VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Get the installer with the changes
+        run: |
+          git clone --quiet "https://github.com/$GITHUB_REPOSITORY" repo
+          cd repo
+          git checkout --quiet origin/main
+          branches="origin/fix/stage3-pin-release-key origin/feat/regular-user-doas origin/feat/openrc-static-ip"
+          # also take the fix for the kernel step once that branch exists
+          if git rev-parse --verify --quiet origin/fix/kernel-cmdline-in-chroot > /dev/null; then
+            branches="$branches origin/fix/kernel-cmdline-in-chroot"
+          fi
+          git -c user.name=install-test -c user.email=install-test@localhost merge --quiet --no-edit $branches
+          git log --oneline -n 5
+
+      - name: Install the tools for the VM
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 ovmf mmdebstrap python3-pexpect openssh-client
+          # use the disk with the most free space
+          if [ "$(df --output=avail /mnt | tail -n 1)" -gt "$(df --output=avail /var/tmp | tail -n 1)" ]; then
+            echo "W=/mnt/install-test" >> "$GITHUB_ENV"
+          else
+            echo "W=/var/tmp/install-test" >> "$GITHUB_ENV"
+          fi
+          df -h / /mnt
+          ls -l /dev/kvm
+
+      - name: Write the test scripts
+        run: |
+          mkdir t
+          cat > t/live-init <<'END_OF_FILE'
+          #!/bin/bash
+          # First process of the small live system that the installer is started from.
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          mount -t proc proc /proc
+          mount -t sysfs sys /sys
+          mountpoint -q /dev || mount -t devtmpfs dev /dev
+          mkdir -p /dev/pts /dev/shm
+          ln -sfn /proc/self/fd /dev/fd
+          ln -sf /proc/self/fd/0 /dev/stdin
+          ln -sf /proc/self/fd/1 /dev/stdout
+          ln -sf /proc/self/fd/2 /dev/stderr
+          mount -t devpts devpts /dev/pts
+          mount -t tmpfs tmpfs /dev/shm
+          mount -t tmpfs tmpfs /run
+          mount -t tmpfs -o size=6G tmpfs /tmp
+          mount -o remount,rw /
+          hostname live
+          ip link set lo up
+          /usr/lib/systemd/systemd-udevd --daemon
+          udevadm trigger --action=add
+          udevadm settle --timeout=30
+          dhcpcd -q -w
+          mkdir -p /run/sshd
+          /usr/sbin/sshd
+          echo "LIVE-READY"
+          while :; do sleep 3600; done
+          END_OF_FILE
+          cat > t/make-config.sh <<'END_OF_FILE'
+          #!/bin/bash
+          # Runs inside the live system, in the installer's directory.
+          # Writes gentoo.conf for this test, starting from gentoo.conf.example.
+          # $1: name of the network card, $2: file with the ssh public key for root, $3: Gentoo mirror (optional)
+          set -euo pipefail
+          nic="$1"
+          key="$(cat "$2")"
+          mirror="${3:-https://distfiles.gentoo.org}"
+          cp gentoo.conf.example gentoo.conf
+
+          # $1: start of the line to replace (must match exactly one line), $2: the new line
+          function set_line() {
+          	local count
+          	count="$(grep -c -- "^$1" gentoo.conf || true)"
+          	[[ $count == 1 ]] || { echo "expected exactly one line starting with '$1', found $count" >&2; exit 1; }
+          	START="$1" NEW="$2" awk 'index($0, ENVIRON["START"]) == 1 { print ENVIRON["NEW"]; next } { print }' gentoo.conf > gentoo.conf.new
+          	mv gentoo.conf.new gentoo.conf
+          }
+
+          set_line $'\tcreate_classic_single_disk_layout ' $'\tcreate_classic_single_disk_layout swap=false type=efi luks=false root_fs=ext4 /dev/vdb'
+          set_line 'TIMEZONE='                      'TIMEZONE="UTC"'
+          set_line 'OPENRC_NETWORK_DHCP='           'OPENRC_NETWORK_DHCP=false'
+          set_line 'OPENRC_NETWORK_INTERFACE_NAME=' "OPENRC_NETWORK_INTERFACE_NAME=\"$nic\""
+          set_line 'OPENRC_NETWORK_ADDRESSES='      'OPENRC_NETWORK_ADDRESSES=("192.168.122.50/24" "fd00:122::50/64")'
+          set_line 'OPENRC_NETWORK_GATEWAY='        'OPENRC_NETWORK_GATEWAY="192.168.122.1"'
+          set_line 'OPENRC_NETWORK_DNS='            'OPENRC_NETWORK_DNS=("192.168.122.3" "1.1.1.1")'
+          set_line 'PORTAGE_SYNC_TYPE='             'PORTAGE_SYNC_TYPE="rsync"'
+          set_line 'GENTOO_MIRROR='                 "GENTOO_MIRROR=\"$mirror\""
+          set_line 'STAGE3_VARIANT='                'STAGE3_VARIANT="openrc"'
+          set_line 'USE_PORTAGE_TESTING='           'USE_PORTAGE_TESTING=false'
+          set_line 'SELECT_MIRRORS='                'SELECT_MIRRORS=false'
+          set_line 'ROOT_SSH_AUTHORIZED_KEYS='      "ROOT_SSH_AUTHORIZED_KEYS=\"$key\""
+          set_line 'USER_NAME='                     'USER_NAME="larry"'
+          set_line 'I_HAVE_READ_AND_EDITED_THE_CONFIG_PROPERLY=' 'I_HAVE_READ_AND_EDITED_THE_CONFIG_PROPERLY=true'
+
+          # Gentoo's installkernel refuses to install a kernel from inside a chroot while no
+          # kernel command line is configured, and the kernel step of the installer stops there
+          # (issues 155 and 156 of oddlama/gentoo-install). If this copy of the installer does
+          # not configure one by itself yet, do it by hand here so the test can go on.
+          if ! grep -q '^function configure_kernel_cmdline' scripts/main.sh; then
+          	cat >> gentoo.conf <<'END_OF_HOOK'
+
+          function after_configure_portage() {
+          	mkdir -p /etc/cmdline.d
+          	get_cmdline > /etc/cmdline.d/install-test.conf
+          }
+          END_OF_HOOK
+          fi
+
+          echo "Settings changed for this test:"
+          diff gentoo.conf.example gentoo.conf | grep '^>' || true
+          END_OF_FILE
+          cat > t/run.sh <<'END_OF_FILE'
+          #!/bin/bash
+          # Full install test. Installs Gentoo with ./install inside a VM, then boots the
+          # installed system by itself and checks it. Needs root, QEMU with KVM and OVMF.
+          #   run.sh prepare   keys, passwords, empty target disk
+          #   run.sh live      builds the small live system the installer is started from
+          #   run.sh install   boots the live system and runs the installer on the target disk
+          #   run.sh check     boots the installed system and checks network, user and doas
+          #   run.sh logs      prints what helps when something went wrong
+          set -euo pipefail
+          T="$(cd "$(dirname "$0")" && pwd)"
+          export W="${W:-/var/tmp/install-test}"
+          REPO="${REPO:-$PWD/repo}"
+          UBUNTU_MIRROR="${UBUNTU_MIRROR:-http://archive.ubuntu.com/ubuntu}"
+          NET="net=192.168.122.0/24,host=192.168.122.1,dns=192.168.122.3,dhcpstart=192.168.122.15"
+
+          # $1: name for the log and pid file, rest: more qemu arguments
+          function qemu() {
+          	local name="$1"
+          	shift
+          	local accel=(-accel kvm -cpu host)
+          	if [[ ! -w /dev/kvm ]]; then
+          		[[ "${ALLOW_SLOW_VM:-}" == 1 ]] \
+          			|| { echo "No KVM on this machine, a full install would take many hours." >&2; exit 1; }
+          		accel=(-accel "tcg,thread=multi" -cpu max)
+          	fi
+          	qemu-system-x86_64 "${accel[@]}" -smp "${VM_CPUS:-$(nproc)}" -m "${VM_MEM:-8192}" \
+          		-display none -serial "file:$W/$name-serial.log" -no-reboot -daemonize -pidfile "$W/$name.pid" \
+          		-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+          		-drive if=pflash,format=raw,file="$W/efivars.fd" \
+          		-device virtio-rng-pci \
+          		-device virtio-net-pci,netdev=n0,addr=0x10 \
+          		"$@"
+          }
+
+          function vm_ssh() {
+          	ssh -i "$W/id" -p "${VM_PORT:-2222}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          		-o LogLevel=ERROR -o ConnectTimeout=10 root@127.0.0.1 "$@"
+          }
+
+          # $1: seconds to wait until the VM answers on ssh
+          function wait_ssh() {
+          	local i
+          	for ((i = 0; i < $1; i += 5)); do
+          		vm_ssh true 2>/dev/null && return 0
+          		sleep 5
+          	done
+          	return 1
+          }
+
+          # $1: name of the VM, $2: seconds to wait until it is off (it is stopped after that)
+          function wait_off() {
+          	local pid i
+          	# qemu removes its pid file when it exits
+          	[[ -e "$W/$1.pid" ]] || return 0
+          	pid="$(cat "$W/$1.pid")"
+          	for ((i = 0; i < $2; i++)); do
+          		kill -0 "$pid" 2>/dev/null || return 0
+          		sleep 1
+          	done
+          	kill "$pid" 2>/dev/null || true
+          }
+
+          function prepare() {
+          	rm -rf "$W"
+          	mkdir -p "$W"
+          	ssh-keygen -q -t ed25519 -N '' -C install-test -f "$W/id"
+          	# throwaway passwords for root and the regular user of the test system
+          	(umask 077; openssl rand -base64 18 > "$W/pw-root"; openssl rand -base64 18 > "$W/pw-user")
+          	if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+          		echo "::add-mask::$(cat "$W/pw-root")"
+          		echo "::add-mask::$(cat "$W/pw-user")"
+          	fi
+          	cp /usr/share/OVMF/OVMF_VARS_4M.fd "$W/efivars.fd"
+          	truncate -s 30G "$W/target.img"
+          }
+
+          function live() {
+          	mmdebstrap --mode=root --variant=minbase --components=main,universe \
+          		--include=udev,kmod,iproute2,iputils-ping,dhcpcd-base,openssh-server,ca-certificates,wget,gpgv,gdisk,parted,dosfstools,e2fsprogs,xz-utils,python3,uuid-runtime,util-linux-extra,procps \
+          		noble "$W/live" "$UBUNTU_MIRROR"
+
+          	# kernel for the live system, started directly by qemu
+          	mkdir -p "$W/kernel"
+          	local kpkg kver
+          	kpkg="$(apt-cache depends linux-image-virtual | awk '$1 == "Depends:" && $2 ~ /^linux-image-[0-9]/ { print $2 }')"
+          	kver="${kpkg#linux-image-}"
+          	(cd "$W/kernel" && apt-get download "$kpkg" "linux-modules-$kver" && for deb in *.deb; do dpkg-deb -x "$deb" x; done)
+          	cp "$W/kernel/x/boot/vmlinuz-$kver" "$W/vmlinuz"
+          	# the EFI partition is FAT, mounting it needs these character tables
+          	mkdir -p "$W/live/lib/modules/$kver/kernel/fs"
+          	cp -a "$W/kernel/x/lib/modules/$kver/kernel/fs/nls" "$W/live/lib/modules/$kver/kernel/fs/"
+          	cp "$W/kernel/x/lib/modules/$kver"/modules.{builtin,builtin.modinfo,order} "$W/live/lib/modules/$kver/"
+          	chroot "$W/live" depmod "$kver"
+
+          	install -m755 "$T/live-init" "$W/live/sbin/live-init"
+          	install -m755 "$T/make-config.sh" "$W/live/root/make-config.sh"
+          	# the installer wants ntpd, but the clock of the VM already comes from its host
+          	printf '#!/bin/sh\nexit 0\n' > "$W/live/usr/local/sbin/ntpd"
+          	chmod 755 "$W/live/usr/local/sbin/ntpd"
+          	install -d -m700 "$W/live/root/.ssh"
+          	install -m600 "$W/id.pub" "$W/live/root/.ssh/authorized_keys"
+          	rm -f "$W/live/etc/resolv.conf"
+          	cp -a "$REPO" "$W/live/root/gentoo-install"
+          	rm -rf "$W/live/root/gentoo-install/.git"
+          	mke2fs -q -t ext4 -L live -d "$W/live" "$W/live.img" 3G
+          }
+
+          function install_gentoo() {
+          	qemu live -kernel "$W/vmlinuz" -append "root=/dev/vda rw console=ttyS0 init=/sbin/live-init" \
+          		-drive file="$W/live.img",format=raw,if=none,id=live -device virtio-blk-pci,drive=live,serial=live \
+          		-drive file="$W/target.img",format=raw,if=none,id=target -device virtio-blk-pci,drive=target,serial=target \
+          		-netdev "user,id=n0,ipv4=on,ipv6=off,$NET,hostfwd=tcp:127.0.0.1:2222-192.168.122.15:22"
+          	wait_ssh 900 || { echo "The live system did not come up." >&2; exit 1; }
+
+          	local nic rc
+          	nic="$(vm_ssh 'ls /sys/class/net | grep -v "^lo$" | head -n 1')"
+          	echo "$nic" > "$W/nic"
+          	vm_ssh "cd /root/gentoo-install && /root/make-config.sh $nic /root/.ssh/authorized_keys ${GENTOO_MIRROR_OVERRIDE:-}"
+
+          	set +e
+          	python3 -u "$T/vmtest.py" install 2>&1 | tee "$W/install.log"
+          	rc="${PIPESTATUS[0]}"
+          	set -e
+
+          	# stop what is still running inside the new system, unmount it and switch the VM off
+          	vm_ssh 'for p in /proc/[0-9]*; do [ "$(readlink "$p/root" 2>/dev/null)" = /tmp/gentoo-install/root ] && kill -9 "${p#/proc/}"; done
+          		sync; sleep 1
+          		umount -R /tmp/gentoo-install/root 2>/dev/null || umount -R -l /tmp/gentoo-install/root 2>/dev/null
+          		sync; sleep 2; echo o > /proc/sysrq-trigger' || true
+          	wait_off live 120
+          	exit "$rc"
+          }
+
+          function check() {
+          	qemu installed \
+          		-drive file="$W/target.img",format=raw,if=none,id=target -device virtio-blk-pci,drive=target,serial=target \
+          		-netdev "user,id=n0,ipv4=on,ipv6=on,$NET,ipv6-net=fd00:122::/64,ipv6-host=fd00:122::1,hostfwd=tcp:127.0.0.1:2222-192.168.122.50:22,hostfwd=tcp:127.0.0.1:2223-192.168.122.15:22"
+          	if ! wait_ssh 600; then
+          		echo "The installed system does not answer on its static address." >&2
+          		VM_PORT=2223 vm_ssh 'echo "It answers on a DHCP address instead:"; ip -o addr; tail -n 8 /etc/dhcpcd.conf' >&2 || true
+          		wait_off installed 1
+          		exit 1
+          	fi
+
+          	local rc
+          	set +e
+          	python3 -u "$T/vmtest.py" check
+          	rc="$?"
+          	set -e
+          	vm_ssh poweroff || true
+          	wait_off installed 120
+          	exit "$rc"
+          }
+
+          function logs() {
+          	ls -la "$W" || true
+          	for f in "$W"/*-serial.log; do
+          		[[ -e $f ]] || continue
+          		echo "--- last lines of $f"
+          		tail -n 40 "$f" || true
+          	done
+          }
+
+          case "${1:-}" in
+          	prepare) prepare ;;
+          	live) live ;;
+          	install) install_gentoo ;;
+          	check) check ;;
+          	logs) logs ;;
+          	*) echo "usage: $0 prepare|live|install|check|logs" >&2; exit 1 ;;
+          esac
+          END_OF_FILE
+          cat > t/vmtest.py <<'END_OF_FILE'
+          #!/usr/bin/env python3
+          # Drives the test VM over ssh.
+          #   vmtest.py install   runs ./install in the live system and answers its questions
+          #   vmtest.py check     checks the installed system after it has booted by itself
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+
+          import pexpect
+
+          W = os.environ["W"]
+          USER = "larry"
+          ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+          def ssh_args(port=2222):
+              return ["-i", W + "/id", "-p", str(port),
+                      "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                      "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=10",
+                      "root@127.0.0.1"]
+
+
+          def secret(name):
+              with open(W + "/" + name) as f:
+                  return f.read().strip()
+
+
+          def install():
+              passwords = {"root": secret("pw-root"), USER: secret("pw-user")}
+              child = pexpect.spawn("ssh", ssh_args() + ["-tt", "cd /root/gentoo-install && ./install"],
+                                    encoding="utf-8", codec_errors="replace", timeout=5400)
+              child.logfile_read = sys.stdout
+              patterns = [
+                  r"Do you really want to apply this disk configuration\? \(Y/n\) ",
+                  r"Do you want to assign a root password now\? \(Y/n\) ",
+                  r"Do you want to assign a password for " + USER + r" now\? \(Y/n\) ",
+                  r"(?i)password: ?$",
+                  r"Specify next action ",
+                  r"Continue without recommended programs\? \(Y/n\) ",
+                  r"Gentoo installation complete\.",
+                  pexpect.EOF,
+                  pexpect.TIMEOUT,
+              ]
+              password_for = None
+              retried = False
+              while True:
+                  i = child.expect(patterns)
+                  if i in (0, 5):
+                      time.sleep(1)
+                      child.sendline("y")
+                  elif i in (1, 2):
+                      password_for = "root" if i == 1 else USER
+                      time.sleep(1)
+                      child.sendline("y")
+                  elif i == 3:
+                      if password_for is None:
+                          print("\nINSTALL-TEST: unexpected password prompt", flush=True)
+                          return 1
+                      time.sleep(1)
+                      child.sendline(passwords[password_for])
+                  elif i == 4:
+                      # A command of the installer failed. Retry once (downloads can fail), then give up.
+                      time.sleep(2)
+                      if retried:
+                          child.sendline("a")
+                          child.expect([pexpect.EOF, pexpect.TIMEOUT], timeout=60)
+                          print("\nINSTALL-TEST: a command failed twice, aborted", flush=True)
+                          return 1
+                      retried = True
+                      child.sendline("r")
+                  elif i == 6:
+                      child.expect([pexpect.EOF, pexpect.TIMEOUT], timeout=300)
+                      print("\nINSTALL-TEST: installer finished", flush=True)
+                      return 0
+                  elif i == 7:
+                      print("\nINSTALL-TEST: installer ended before it was complete", flush=True)
+                      return 1
+                  else:
+                      print("\nINSTALL-TEST: no output for too long, giving up", flush=True)
+                      return 1
+
+
+          def run(cmd, timeout=90):
+              p = subprocess.run(["ssh"] + ssh_args() + [cmd], capture_output=True, text=True, timeout=timeout)
+              return (p.stdout + p.stderr).strip()
+
+
+          def check():
+              nic = secret("nic")
+              pw_user = secret("pw-user")
+              results = []
+
+              def ok(name, cond, detail=""):
+                  results.append((name, bool(cond), detail))
+                  print(("PASS  " if cond else "FAIL  ") + name + (("  [" + detail + "]") if detail else ""), flush=True)
+
+              print("System: " + run("cat /etc/gentoo-release; uname -r").replace("\n", ", "))
+              log = ANSI.sub("", open(W + "/install.log", errors="replace").read())
+              ok("stage3 signature accepted with a pinned release key, checksum matched",
+                 "Verifying tarball signature" in log and "Verifying tarball integrity" in log and "Extracting stage3 tarball" in log)
+
+              # static network, applied by dhcpcd at boot
+              for _ in range(30):
+                  v6 = run("ip -6 -o addr show dev %s scope global -tentative" % nic)
+                  if "fd00:122::50/64" in v6:
+                      break
+                  time.sleep(1)
+              v4 = run("ip -4 -o addr show dev %s" % nic)
+              ok("dhcpcd is in the default runlevel and running",
+                 "dhcpcd" in run("rc-update show default") and "started" in run("rc-service dhcpcd status"))
+              ok("static IPv4 address 192.168.122.50/24 on " + nic, "inet 192.168.122.50/24" in v4, v4)
+              ok("no DHCP lease beside the static address", len(re.findall(r"inet \d", v4)) == 1)
+              ok("static IPv6 address fd00:122::50/64 on " + nic, "fd00:122::50/64" in v6, v6)
+              route = run("ip -4 route show default")
+              ok("default route via 192.168.122.1", "default via 192.168.122.1 dev " + nic in route, route)
+              dns = run("grep ^nameserver /etc/resolv.conf")
+              ok("both name servers in /etc/resolv.conf", "192.168.122.3" in dns and "1.1.1.1" in dns, dns.replace("\n", ", "))
+              ok("IPv4 gateway answers ping", " 0% packet loss" in run("ping -c 2 -W 3 192.168.122.1"))
+              ok("IPv6 gateway answers ping", " 0% packet loss" in run("ping -6 -c 2 -W 3 fd00:122::1"))
+
+              # regular user and doas
+              ident = run("id " + USER)
+              ok(USER + " exists and is in wheel, users, audio, video",
+                 all("(%s)" % g in ident for g in ("wheel", "users", "audio", "video")), ident)
+              ok(USER + " has a home directory and bash as shell",
+                 run("getent passwd %s | cut -d: -f6,7" % USER) == "/home/%s:/bin/bash" % USER)
+              ok(USER + " has a password", run("passwd -S %s | cut -d' ' -f2" % USER) == "P")
+              ok("app-admin/doas is installed", "doas-" in run("ls /var/db/pkg/app-admin/"), run("ls /var/db/pkg/app-admin/"))
+              perms = run("stat -c '%a %U:%G' /etc/doas.conf")
+              ok("/etc/doas.conf is 400 root:root", perms == "400 root:root", perms)
+              ok("doas accepts its config file", run("doas -C /etc/doas.conf && echo config-ok").endswith("config-ok"))
+
+              sh = pexpect.spawn("ssh", ssh_args() + ["-tt"], encoding="utf-8", codec_errors="replace", timeout=120)
+
+              def prompt():
+                  sh.sendline("export PS1='PROMPT> '")
+                  sh.expect("PROMPT> $")
+
+              def cmd(line):
+                  sh.sendline(line)
+                  sh.expect("PROMPT> $")
+                  out = ANSI.sub("", sh.before.replace("\r", "")).strip().split("\n")
+                  return "\n".join(out[1:]).strip()
+
+              def cmd_with_password(line, password):
+                  sh.sendline(line)
+                  sh.expect("(?i)password: ?$")
+                  sh.sendline(password)
+                  sh.expect("PROMPT> $")
+                  out = ANSI.sub("", sh.before.replace("\r", "")).strip().split("\n")
+                  return out[-1].strip() if out else ""
+
+              sh.expect(r"[#$] $")
+              prompt()
+              sh.sendline("su - " + USER)
+              sh.expect(r"[#$] $")
+              prompt()
+              out = cmd("doas -n id")
+              ok("doas without a password is refused", "uid=0" not in out and "doas" in out, out)
+              out = cmd_with_password("doas id", "not-the-password")
+              ok("doas with a wrong password is refused", "uid=0" not in out, out)
+              out = cmd_with_password("doas id", pw_user)
+              ok("doas with the user's own password runs the command as root", "uid=0(root)" in out, out)
+              out = cmd_with_password("su - %s -c id" % USER, pw_user)
+              ok("the user's password is accepted for a login", "uid=" in out and "(%s)" % USER in out, out)
+              sh.close(force=True)
+
+              failed = [r for r in results if not r[1]]
+              print("RESULT: %d passed, %d failed" % (len(results) - len(failed), len(failed)), flush=True)
+              if os.environ.get("GITHUB_ACTIONS"):
+                  for name, _, detail in failed:
+                      print("::error title=Install test::FAILED: %s %s" % (name, detail.replace("\n", " ")))
+                  print("::notice title=Install test::%d checks passed, %d failed" % (len(results) - len(failed), len(failed)))
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a") as f:
+                      f.write("### Install test: %d passed, %d failed\n\n" % (len(results) - len(failed), len(failed)))
+                      for name, good, _ in results:
+                          f.write("- %s %s\n" % ("PASS" if good else "FAIL", name))
+              return 1 if failed else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(install() if sys.argv[1] == "install" else check())
+          END_OF_FILE
+          chmod +x t/*
+
+      - name: Prepare keys and an empty disk
+        run: sudo env W="$W" GITHUB_ACTIONS="$GITHUB_ACTIONS" bash t/run.sh prepare
+
+      - name: Build the live system
+        run: sudo env W="$W" REPO="$PWD/repo" bash t/run.sh live
+
+      - name: Install Gentoo in the VM
+        run: sudo env W="$W" bash t/run.sh install
+
+      - name: Boot the installed system and check it
+        run: sudo env W="$W" GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" bash t/run.sh check
+
+      - name: Logs
+        if: always()
+        run: sudo env W="$W" bash t/run.sh logs
