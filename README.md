@@ -1,3 +1,58 @@
+## About this fork
+
+This fork of [oddlama/gentoo-install](https://github.com/oddlama/gentoo-install) carries nine changes:
+seven bug fixes and two small features. Each one is open as a pull request on the original project,
+and none has been merged yet (as of December 30, 2026).
+
+Everything from [About gentoo-install](#about-gentoo-install) on is the original README,
+plus one section for each of the two features.
+
+### What is different
+
+| Change | What it does | Pull request |
+|---|---|---|
+| Kernel step | Writes a kernel command line before the kernel is installed, so the installation no longer stops at installkernel's chroot check. | [#167](https://github.com/oddlama/gentoo-install/pull/167) |
+| Stage3 signature | Has to come from one of Gentoo's release keys, pinned by fingerprint. Before, a signature by any key in the keyring passed. | [#168](https://github.com/oddlama/gentoo-install/pull/168) |
+| Static IP on OpenRC | New options for a static address, gateway and DNS servers through dhcpcd. DHCP stays the default. | [#169](https://github.com/oddlama/gentoo-install/pull/169) |
+| btrfs on one disk | No RAID profile is passed to `mkfs.btrfs` for a single device. | [#170](https://github.com/oddlama/gentoo-install/pull/170) |
+| LUKS header backups | Each backup is named after its own device. | [#171](https://github.com/oddlama/gentoo-install/pull/171) |
+| `--chroot <DIR> [CMD...]` | The command is run in the chroot, as the help text says. | [#172](https://github.com/oddlama/gentoo-install/pull/172) |
+| systemd-networkd addresses | `./configure` saves all addresses, not only the first. | [#173](https://github.com/oddlama/gentoo-install/pull/173) |
+| Timezone | `./configure` uses a default when it cannot detect one. | [#174](https://github.com/oddlama/gentoo-install/pull/174) |
+| Regular user | Optional user who can become root via `doas`. | [#175](https://github.com/oddlama/gentoo-install/pull/175) |
+
+### How it was tested
+
+- **Full install:** a [test on GitHub Actions](https://github.com/obardotdev/gentoo-install/actions/runs/52331160760)
+  installs Gentoo in a QEMU VM (amd64, OpenRC, EFI, ext4), boots the result and checks it.
+  It passed 19 of 19 checks on December 28, 2026. It ran with four of the changes: the kernel step,
+  the stage3 signature, the static IP and the regular user. The test file is on the
+  [`test/install-vm`](https://github.com/obardotdev/gentoo-install/blob/test/install-vm/.github/workflows/install-test.yml) branch.
+- **The other five** were checked one at a time, without a full install. Each pull request says how.
+- **All nine together:** `tests/shellcheck.sh` passes. No full install has been run with all nine yet.
+
+Not tested in a full install: BIOS boot, encrypted disks, btrfs, ZFS, RAID, a systemd stage3
+and the new `./configure` menu entries.
+
+### How to try it
+
+Boot a live system as described under [Usage](#usage), but clone this fork:
+
+```bash
+git clone -b all-fixes "https://github.com/obardotdev/gentoo-install"
+cd gentoo-install
+./configure     # configure to your liking, save as gentoo.conf
+./install       # begin installation
+```
+
+The installer partitions disks, so try it in a VM first.
+If one of the changes misbehaves, please comment on its pull request.
+
+### Credit
+
+gentoo-install is by [oddlama](https://github.com/oddlama) and its contributors,
+under the MIT license ([LICENSE](LICENSE)). More of my projects: [obar.dev](https://obar.dev)
+
 ## About gentoo-install
 
 This project aspires to be your favourite way to install gentoo.
